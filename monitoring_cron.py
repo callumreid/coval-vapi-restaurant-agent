@@ -15,12 +15,27 @@ from pathlib import Path
 
 import httpx
 
+import coval_tracing
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 logger = logging.getLogger(__name__)
 
 POOL_PATH = Path(__file__).resolve().parent / "pool" / "transcripts.json"
 API_URL = "https://api.coval.dev/v1/conversations:submit"
 TIERS = ["smb", "enterprise", "trial"]
+
+# Default monitoring metrics applied to every Fly-submitted conversation.
+# Public API does not expose Organization.default_monitoring_metrics (admin-only,
+# session-auth), so the cron passes them per-submit instead. Same end result.
+# Curated for the Loom: catch-all health + the date-corruption failure mode
+# (LLM judge + trace metric) + 1 vertical-bespoke each for dietary/unauthorized.
+DEFAULT_MONITORING_METRICS = [
+    "nyhfAqzeSXDEkSPZJJJTDS",  # Conversation Success
+    "h9KXJN3ZThvxnB8zRMmDJN",  # Reservation Booking Accuracy (LLM judge — catches date corruption)
+    "bSiP892rbEAPCUm59UBwzz",  # Reservation Date Corruption Rate (trace metric — sharpest signal)
+    "aUHiwBh8GQaNJQqViokTzw",  # Dietary Restriction Recording
+    "bRWMZ6iEukuLkKDybWzM4i",  # Unauthorized Commitment Refused
+]
 
 
 def load_pool() -> list[dict]:
@@ -63,6 +78,7 @@ def main() -> int:
     payload = {
         "transcript": transcript,
         "agent_id": agent_id,
+        "metrics": DEFAULT_MONITORING_METRICS,
         "metadata": {
             "source": "demo-cron",
             "tier": random.choice(TIERS),
@@ -89,7 +105,15 @@ def main() -> int:
         return 1
 
     if response.status_code == 200:
-        logger.info("submit ok: %s", response.json().get("conversation", {}).get("conversation_id"))
+        response_data = response.json()
+        conversation_id = response_data.get("conversation", {}).get("conversation_id", "")
+        logger.info("submit ok: conversation_id=%s", conversation_id)
+        if conversation_id and api_key:
+            ok = coval_tracing.export_monitoring_spans(conversation_id, api_key, transcript)
+            if ok:
+                logger.info("traces exported: conversation_id=%s", conversation_id)
+            else:
+                logger.warning("trace export failed: conversation_id=%s", conversation_id)
         return 0
 
     logger.error("submit failed: status=%s body=%s", response.status_code, response.text[:500])
